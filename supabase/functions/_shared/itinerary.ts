@@ -8,6 +8,7 @@ type AssistantOptions = {
   morningTime?: string;
   travelLeadMinutes?: number;
   homeAddress?: string;
+  completedTasks?: string[];
   trips?: Record<string, { timeZone?: string; morningTime?: string }>;
   stays?: { id: string; checkIn: string; checkOut: string; address: string }[];
   details?: Record<string, RecordValue>;
@@ -16,6 +17,9 @@ type AssistantOptions = {
 
 type Action = {
   key: string;
+  category: "travel" | "task";
+  relatedKeys: string[];
+  titles: string[];
   kind: Kind;
   title: string;
   date: string;
@@ -186,6 +190,8 @@ function fromRecord(key: string, data: RecordValue, options: AssistantOptions): 
   const originQuestion = requiresRoute && !tentative && !origin ? "你會從哪裡出發？" : "";
   return {
     key, kind, title, date, timeZone, start, arrive, depart,
+    category: data.category === "task" || kind === "school" || kind === "email" ? "task" : "travel",
+    relatedKeys: [key], titles: [title],
     destination: str(data.destination),
     address, tentative, originQuestion,
     optional: data.optional === true,
@@ -210,6 +216,8 @@ function corroborates(action: Action, email: Action): boolean {
 function emailEnrichment(primary: Action, email: Action): Action {
   return {
     ...primary,
+    relatedKeys: [...new Set([...primary.relatedKeys, ...email.relatedKeys])],
+    titles: [...new Set([...primary.titles, ...email.titles])],
     emailUrl: email.emailUrl || primary.emailUrl,
     instruction: email.instruction || primary.instruction,
     dueDate: primary.dueDate || email.dueDate,
@@ -277,9 +285,9 @@ export function buildItinerary(stateValue: unknown, settingsValue: unknown, clou
     const kind = task.templateKind === "school-admin" || (task.templateKind === "course" && task.priority === "high")
       ? "school" : emailUrl && task.priority === "high" ? "email" : "stop";
     add(`task:${id}`, {
-      title: task.title, kind, status: task.status, dueDate: task.dueDate, timeZone: task.timeZone,
+      title: task.title, category: "task", kind, status: task.status, dueDate: task.dueDate, timeZone: task.timeZone,
       startAt: task.scheduledAt, destination: task.location, emailUrl,
-      instruction: kind === "school" || kind === "email" ? task.description : undefined,
+      instruction: task.description,
     });
   }
   for (const event of rows(state.studyEvents)) {
@@ -300,7 +308,7 @@ export function buildItinerary(stateValue: unknown, settingsValue: unknown, clou
     for (const date of dates) {
       const key = `event:${id}${event.repeatWeekly === true ? `:${date}` : ""}`;
       add(key, {
-        title: event.title, date, startAt: schoolDeadline ? undefined : event.startTime,
+        title: event.title, category: "task", date, startAt: schoolDeadline ? undefined : event.startTime,
         dueAt: schoolDeadline ? event.startTime : undefined, destination: event.location || event.classroom,
         status: event.status, kind: schoolDeadline ? "school" : fixed ? "slot" : "stop",
         dueDate: schoolDeadline ? date : undefined, optional: event.mandatory === false,
@@ -356,9 +364,37 @@ export function buildItinerary(stateValue: unknown, settingsValue: unknown, clou
 type Itinerary = ReturnType<typeof buildItinerary>;
 type Delivery = { key: string; text: string };
 
-export function isItineraryQuestion(text: string): boolean {
-  return /^(下一步去哪|我幾點該出門)[？?]?$/.test(text.trim())
-    || /^\/(next|leave)(?:@[A-Za-z0-9_]{5,32})?$/i.test(text.trim());
+type ItineraryQuestion = "travel" | "departure" | "task";
+
+export function parseItineraryQuestion(text: string): ItineraryQuestion | null {
+  const clean = text.trim().replace(/[？?]$/, "");
+  if (clean === "下一步去哪" || /^\/next(?:@[A-Za-z0-9_]{5,32})?$/i.test(clean)) return "travel";
+  if (clean === "我幾點該出門" || /^\/leave(?:@[A-Za-z0-9_]{5,32})?$/i.test(clean)) return "departure";
+  if (clean === "下一件待辦是什麼" || /^\/tasks(?:@[A-Za-z0-9_]{5,32})?$/i.test(clean)) return "task";
+  return null;
+}
+
+function isCompleted(action: Action, settings: AssistantOptions): boolean {
+  return action.category === "task" && Array.isArray(settings.completedTasks)
+    && action.relatedKeys.some((key) => settings.completedTasks?.includes(key));
+}
+
+export function completionTarget(text: string): string {
+  const line = text.trim().split(/\r?\n/, 1)[0].trim();
+  const match = line.match(/^(?:我\s*)?(?:已經\s*|已\s*)?(?:完成|上傳|繳交|提交)(了|完了)?\s*(.+?)[。！!]*$/u);
+  if (!match || (!match[1] && !/^(?:我\s*)?已/.test(line))) return "";
+  return match[2].trim();
+}
+
+export function matchCompletedTask(itinerary: Itinerary, target: string): Action | null {
+  const normalize = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const name = normalize(target);
+  if (target.length > 130 || !name) return null;
+  const matches = itinerary.actions.filter((action) => action.category === "task" && action.titles.some((title) => {
+    const saved = normalize(title);
+    return saved === name || (name.length >= 7 && saved.includes(name));
+  }));
+  return matches.length === 1 ? matches[0] : null;
 }
 
 function timeLabel(at: number, action: Action, now: number): string {
@@ -398,10 +434,10 @@ function actionText(action: Action, now: number): string {
       ? /航班|飛機|flight/i.test(action.title) ? "起飛" : "發車"
       : "開始";
     lines.push(`${label}｜${timeLabel(action.start, action, now)}`);
-  } else if (!(action.kind === "email" || action.kind === "school" || action.emailUrl)) {
+  } else if (action.category === "travel") {
     lines.push("開始時間待確認");
   }
-  if (action.kind === "email" || action.kind === "school" || action.emailUrl) {
+  if (action.category === "task" || action.emailUrl) {
     const due = action.dueAt !== null ? timeLabel(action.dueAt, action, now)
       : action.dueDate ? `${action.dueDate}，時間待確認` : "待確認";
     lines.push(`截止｜${due}`);
@@ -411,7 +447,7 @@ function actionText(action: Action, now: number): string {
     lines.splice(1, 0, `建議出門｜${timeLabel(action.depart, action, now)}${late}${action.estimate ? "（含轉乘緩衝的估算）" : ""}`);
   } else if (action.originQuestion) {
     lines.push(action.originQuestion);
-  } else if (["transport", "slot", "call"].includes(action.kind)) {
+  } else if (action.category === "travel") {
     lines.push("建議出門時間待確認");
   }
   if (action.arrive !== null) {
@@ -444,14 +480,21 @@ function actionTime(action: Action): number | null {
     ?? (action.dueDate ? deadline(action) : action.date ? stamp(action.date, "12:00", action.timeZone) : null);
 }
 
-export function nextItineraryReply(itinerary: Itinerary, now = Date.now()): string {
-  const actions = itinerary.actions.filter((action) => !action.optional
-    && (deadline(action) ?? Infinity) >= now
-    && (action.kind !== "stop" || action.date));
+export function nextItineraryReply(itinerary: Itinerary, now = Date.now(), question: ItineraryQuestion = "travel"): string {
+  const actions = itinerary.actions.filter((action) => {
+    if (action.optional || isCompleted(action, itinerary.settings)) return false;
+    if (question === "task") {
+      return action.category === "task" && (action.kind === "school" || action.kind === "email"
+        || action.key.startsWith("task:")) && (deadline(action) ?? Infinity) >= now;
+    }
+    if (action.category !== "travel" || (question === "departure" && !action.destination && !action.address
+      && action.kind !== "transport")) return false;
+    return (deadline(action) ?? Infinity) >= now && (action.kind !== "stop" || action.date);
+  });
   actions.sort((left, right) => (actionTime(left) ?? Infinity) - (actionTime(right) ?? Infinity));
-  return actions.length
-    ? safeText(actionText(actions[0], now), itinerary.settings)
-    : "接下來暫時沒有已存的必辦行程。";
+  if (actions.length) return safeText(actionText(actions[0], now), itinerary.settings);
+  if (question === "task") return "目前沒有已存的待辦。";
+  return "目前沒有已同步的下一段旅行行程。";
 }
 
 function morningDelivery(itinerary: Itinerary, now: number): Delivery | null {
@@ -469,6 +512,7 @@ function morningDelivery(itinerary: Itinerary, now: number): Delivery | null {
   const morning = clock(rule?.morningTime) || clock(settings.morningTime) || "08:00";
   if (time < morning || time >= "12:00") return null;
   const today = actions.filter((action) => {
+    if (isCompleted(action, settings)) return false;
     const localDate = local(now, action.timeZone).date;
     return action.date === localDate
       || (action.start !== null && action.date === shiftDate(localDate, 1)
@@ -517,7 +561,7 @@ export function dueItineraryDeliveries(itinerary: Itinerary, now = Date.now()): 
   const deliveries = morning ? [morning] : [];
   const checked = new Set<string>();
   for (const action of actions) {
-    if (action.optional || action.kind === "stop" || checked.has(action.key)) continue;
+    if (action.optional || action.kind === "stop" || checked.has(action.key) || isCompleted(action, settings)) continue;
     const due = reminderTime(action, settings);
     const end = action.kind === "transport" ? action.depart : deadline(action);
     const missingDeadline = due === null && (action.kind === "email" || action.kind === "school");

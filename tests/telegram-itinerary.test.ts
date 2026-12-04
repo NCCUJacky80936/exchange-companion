@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  buildItinerary, dueItineraryDeliveries, isItineraryQuestion, nextItineraryReply,
+  buildItinerary, completionTarget, dueItineraryDeliveries, matchCompletedTask, nextItineraryReply, parseItineraryQuestion,
 } from "../supabase/functions/_shared/itinerary.ts";
 
 const userSettings = {
@@ -74,7 +74,7 @@ test("Gmail links merge into a saved calendar action, with completion and cancel
   assert.match(result[0].text, /2026-12-04，時間待確認/);
   assert.match(result[0].text, /mail\.google\.com/);
   const withoutDeadline = itinerary([{ ...email, ref: undefined }]);
-  assert.match(nextItineraryReply(withoutDeadline, now), /截止｜待確認/);
+  assert.match(nextItineraryReply(withoutDeadline, now, "task"), /截止｜待確認/);
   const cancelled = buildItinerary({ studyEvents: [form] }, { ...userSettings, actions: [{ ...email, status: "cancelled" }] });
   assert.deepEqual(dueItineraryDeliveries(cancelled, now), []);
   const completed = buildItinerary({ studyEvents: [{ ...form, status: "done" }] }, { ...userSettings, actions: [email] });
@@ -94,9 +94,9 @@ test("reschedules an existing key and keeps regular stops in the morning digest"
   assert.match(digest.text, /09:00｜餐廳[\s\S]*10:00｜展館（可跳過）[\s\S]*16:10｜柏林聖誕列車/);
   assert.equal(dueItineraryDeliveries(old, friday("10:00")).length, 1);
   assert.match(nextItineraryReply(old, friday("09:01")), /柏林聖誕列車/);
-  assert.equal(isItineraryQuestion("下一步去哪？"), true);
-  assert.equal(isItineraryQuestion("我幾點該出門？"), true);
-  assert.equal(isItineraryQuestion("很想知道我幾點該出門"), false);
+  assert.equal(parseItineraryQuestion("下一步去哪？"), "travel");
+  assert.equal(parseItineraryQuestion("我幾點該出門？"), "departure");
+  assert.equal(parseItineraryQuestion("很想知道我幾點該出門"), null);
 });
 
 test("missing origin never falls back to start minus 45 minutes", () => {
@@ -139,4 +139,42 @@ test("an email can link a calendar deadline and its task, preserving the task's 
   assert.equal(dueItineraryDeliveries(buildItinerary(state, settings), friday("20:00")).length, 1);
   state.tasks[0].status = "done";
   assert.deepEqual(dueItineraryDeliveries(buildItinerary(state, settings), friday("20:00")), []);
+});
+
+test("the Telegram queries separate tonight's travel from a school deadline and honor a report of completion", () => {
+  const state = {
+    tasks: [{ id: "he", title: "完成 Usability Engineering 作業：Report on HE", templateKind: "course", priority: "high",
+      scheduledAt: "2026-12-05T00:15", dueDate: "2026-12-05", status: "not-started" }],
+    studyEvents: [{ id: "deadline", title: "Usability Engineering 作業截止：Report on HE", kind: "deadline", mandatory: true,
+      startDate: "2026-12-05", startTime: "00:15" }],
+  };
+  const settings = { ...userSettings, actions: [
+    { ...berlinTrain, date: "2026-12-05", startAt: "00:54", arriveAt: "00:25", departAt: "23:30", title: "ICE 698",
+      destination: "Stuttgart Hauptbahnhof", address: "Arnulf-Klett-Platz 2, 70173 Stuttgart", platform: "" },
+    { id: "school", kind: "email", title: "繳交 Report on HE", ref: "event:deadline", aliases: ["task:he"],
+      emailUrl: "https://mail.google.com/mail/#all/abcd", instruction: "到 Moodle 上傳 Report on HE" },
+  ] };
+  const now = friday("21:46");
+  const plan = buildItinerary(state, settings);
+  for (const question of ["travel", "departure"] as const) {
+    const reply = nextItineraryReply(plan, now, question);
+    assert.match(reply, /週五深夜 23:30/);
+    assert.match(reply, /週六 00:54/);
+    assert.doesNotMatch(reply, /Report on HE|Privatweg/);
+  }
+  assert.match(nextItineraryReply(plan, now, "task"), /Report on HE/);
+  assert.equal(parseItineraryQuestion("下一件待辦是什麼？"), "task");
+  assert.equal(completionTarget("還沒上傳 Report on HE"), "");
+  assert.equal(completionTarget("完成 Report on HE"), "");
+  const target = completionTarget("上傳了Report on HE\n\n要做｜到 Moodle 上傳 Report on HE");
+  assert.equal(matchCompletedTask(plan, target)?.key, "event:deadline");
+  const completed = buildItinerary(state, { ...settings, completedTasks: ["task:he"] });
+  assert.doesNotMatch(nextItineraryReply(completed, now, "task"), /Report on HE/);
+  assert.doesNotMatch(JSON.stringify(dueItineraryDeliveries(completed, now)), /Report on HE/);
+});
+
+test("departure reports missing travel data without returning unrelated tasks", () => {
+  const plan = buildItinerary({ tasks: [{ id: "application", title: "填表", dueDate: "2026-12-05", status: "not-started" }] }, {});
+  assert.match(nextItineraryReply(plan, friday("21:46"), "departure"), /沒有已同步的下一段旅行/);
+  assert.match(nextItineraryReply(plan, friday("21:46"), "task"), /填表/);
 });
