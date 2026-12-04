@@ -88,7 +88,7 @@ ALLOW_CLOUDFLARE_WORKERS_DEPLOY=1 npm run deploy:cloudflare
 
 ### Telegram 行程助理
 
-沿用已配對的 Telegram Bot。套用 `telegram_daily_assistant` migration，部署 `telegram-concierge-webhook` 和 `telegram-itinerary-tick`。這次的資料和設定限後端管理角色存取。購票信原文、住家和飯店起點不進網站、提案匯出或 Git。
+沿用已配對的 Telegram Bot。套用 `telegram_daily_assistant` 和 `telegram_itinerary_gmail_ingest` migrations，部署 `telegram-concierge-webhook` 和 `telegram-itinerary-tick`。這次的資料和設定限後端管理角色存取。購票信原文、住家和飯店起點不進網站、提案匯出或 Git。
 
 正式環境需有 `pg_cron`、`pg_net` 和 Vault。以資料庫管理角色在 SQL Editor 執行以下設定。把範例專案網址換成已部署的 Supabase Edge Function 網址。SQL 會在資料庫內產生呼叫密鑰，Cron 從 Vault 取用，Edge Function 只比對雜湊。相同名稱的排程會更新，停用時可執行 `select cron.unschedule('exchange-telegram-itinerary');`。
 
@@ -138,7 +138,7 @@ $job$);
       "kind": "transport",
       "destination": "出發車站",
       "address": "車站的完整地址",
-      "arriveAt": "15:55",
+      "arriveBeforeMinutes": 15,
       "origin": "overnight",
       "routeOrigin": "last-hotel",
       "routeMinutes": 15,
@@ -151,13 +151,13 @@ $job$);
 }
 ```
 
-- `details` 用 `travel:旅程ID:站點ID`、`event:行事曆ID` 或 `task:任務ID` 補資訊。旅遊站點時間沿用手帳資料。跨日或跨時區時用帶日期及 UTC offset 的時間。手動已核對的建議出門時間可填 `departAt`，變更行程時同步檢查這筆時間。
+- `details` 用 `travel:旅程ID:站點ID`、`event:行事曆ID` 或 `task:任務ID` 補資訊。旅遊站點時間沿用手帳資料。跨日或跨時區時用帶日期及 UTC offset 的時間。`arriveBeforeMinutes` 會隨手帳開始時間更新。若補上已核對的絕對時間 `arriveAt` 或 `departAt`，也要填當時核對的 `expectedStartAt`。手帳開始時間變更時，排程會忽略過期的絕對時間。
 - `origin` 可填 `home` 或 `overnight`。沿用家中設定，或找該段交通當地出發日之前一晚唯一確認的住宿。跨城估算的 `routeOrigin` 須符合該晚的住宿 ID，`routeMinutes` 填該起點的表定交通時間。導航連結只帶目的地。
 - `actions` 可加私有臨時行程，填 `id`、`title`、`kind`、`date` 與其他對應欄位。類型包括 `transport`、`slot`、`call`、`school`、`email`、`stop`。可跳過填 `optional: true`，場地未確認填 `tentative: true`，完成或取消填 `status: "done"` 或 `"cancelled"`。
 - 寄送紀錄按帳號及穩定項目鍵去重。Telegram 回應明確限流時會重試。網路中斷或結果不明時保留紀錄，先查 Bot 送達狀態再由管理者重試，以免重複傳送。
 
 #### Gmail 歸檔同步
 
-在既有已授權的 Gmail 歸檔排程成功後執行 `scripts/sync-telegram-gmail.py --archive-root <私有歸檔目錄> --rules <私有規則檔> --apply`。以既有祕密注入方式提供 `EXCHANGE_SUPABASE_URL` 和 `EXCHANGE_SUPABASE_SERVER_KEY`。移除 `--apply` 只計算符合的事項數。腳本不開啟 Gmail、不抓附件，只從列名的已授權歸檔檔案擷取明確指令、截止和原信連結。
+在既有已授權的 Gmail 歸檔排程成功後執行 `scripts/sync-telegram-gmail.py --archive-root <私有歸檔目錄> --rules <私有規則檔> --apply`。規則檔只在本機私有目錄保留，設為僅擁有人讀取。由管理者為該擁有人產生 32 位元組的隨機 token，只將 SHA-256 雜湊寫入 `telegram_itinerary_gmail_credentials.token_hash`。移除 `--apply` 只計算符合的事項數。腳本不開啟 Gmail、不抓附件，只從列名的已授權歸檔檔案擷取明確指令、截止和原信連結。
 
-規則檔含 `ownerId` 與 `rules`。每條規則指定 `id`、歸檔檔名 `archive`、精確的 `sender` 與 `recipient`、日期界線 `after`／`through`、`subjectPattern`、Telegram 要顯示的 `title`／`instruction`。同一規則只同步最新符合的一封。可為 `deadlinePattern` 指定具名群組 `date`，必須直接匹配信中的 `YYYY-MM-DD`，另可指定 `time` 與規則時區。日期缺失或相互矛盾時顯示待確認。可用 `cancelledPattern`／`donePattern` 處理後續狀態。已存在於手帳的同一件事，用 `ref` 指向原有項目，避免信件與行事曆各自提醒。
+規則檔含 `supabaseUrl`、專用的 `syncToken` 與 `rules`。每條規則指定 `id`、歸檔檔名 `archive`、精確的 `sender` 與 `recipient`、日期界線 `after`／`through`、`subjectPattern`、選填的 `bodyPattern`、Telegram 要顯示的 `title`／`instruction`。同一規則只同步最新符合的一封。可為 `deadlinePattern` 指定具名群組 `date`，直接匹配信中的 `YYYY-MM-DD`，或指定 `year`、`month`、`day` 讀取德文完整日期，另可指定 `time` 與規則時區。日期缺失或相互矛盾時顯示待確認。可用 `cancelledPattern`／`donePattern` 處理後續狀態。已存在於手帳的同一件事，用 `ref` 指向原有項目，同件事的其他手帳項目列入 `aliases`。任一來源記錄完成或取消後，會停止提醒。

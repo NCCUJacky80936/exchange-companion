@@ -4,11 +4,9 @@
 import argparse
 from datetime import date
 import json
-import os
 from pathlib import Path
 import re
 from urllib.request import Request, urlopen
-from uuid import UUID
 
 
 ENTRY = re.compile(
@@ -18,7 +16,24 @@ ENTRY = re.compile(
     r"- Attachments: [^\n]*\n\n```text\n(.*?)\n```[ \t]*$",
     re.MULTILINE | re.DOTALL,
 )
+GERMAN_MONTHS = {
+    month: index for index, month in enumerate(
+        ("januar", "februar", "märz", "april", "mai", "juni",
+         "juli", "august", "september", "oktober", "november", "dezember"), 1)
+}
 ADDRESS = re.compile(r"[a-z\d._%+-]+@[a-z\d.-]+\.[a-z]{2,}", re.IGNORECASE)
+
+
+def deadline_date(match):
+    parts = match.groupdict()
+    try:
+        if parts.get("date"):
+            return date.fromisoformat(parts["date"]).isoformat()
+        month = parts["month"].lower()
+        month_number = int(month) if month.isdigit() else GERMAN_MONTHS[month]
+        return date(int(parts["year"]), month_number, int(parts["day"])).isoformat()
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
 
 
 def build_actions(root, rules):
@@ -39,13 +54,15 @@ def build_actions(root, rules):
         if first > last:
             raise ValueError("Invalid date range")
         subject_pattern = re.compile(rule["subjectPattern"], re.IGNORECASE)
+        body_pattern = re.compile(rule["bodyPattern"], re.IGNORECASE) if rule.get("bodyPattern") else None
         matches = []
         for match in ENTRY.finditer(filename.read_text(encoding="utf-8")):
-            timestamp, subject, from_header, to_header, _, _ = match.groups()
+            timestamp, subject, from_header, to_header, _, body = match.groups()
             if (first <= date.fromisoformat(timestamp[:10]) <= last
                     and sender in ADDRESS.findall(from_header.lower())
                     and recipient in ADDRESS.findall(to_header.lower())
-                    and subject_pattern.search(subject)):
+                    and subject_pattern.search(subject)
+                    and (not body_pattern or body_pattern.search(body))):
                 matches.append(match)
         if not matches:
             continue
@@ -56,6 +73,8 @@ def build_actions(root, rules):
         action = {"title": rule["title"], "instruction": rule["instruction"], "emailUrl": account_link}
         if rule.get("ref"):
             action["ref"] = rule["ref"]
+        if rule.get("aliases"):
+            action["aliases"] = rule["aliases"]
         content = f"{subject}\n{body}"
         for state in ("cancelled", "done"):
             if rule.get(state + "Pattern") and re.search(rule[state + "Pattern"], content, re.IGNORECASE):
@@ -63,16 +82,13 @@ def build_actions(root, rules):
                 break
         if rule.get("deadlinePattern"):
             deadlines = {
-                (match["date"], match.groupdict().get("time"))
+                (deadline_date(match), match.groupdict().get("time"))
                 for match in re.finditer(rule["deadlinePattern"], content, re.IGNORECASE)
             }
             dates = {day for day, _ in deadlines}
-            if len(dates) == 1:
-                try:
-                    action["dueDate"] = date.fromisoformat(dates.pop()).isoformat()
-                except ValueError:
-                    pass
-                if "dueDate" in action and len(deadlines) == 1:
+            if len(dates) == 1 and None not in dates:
+                action["dueDate"] = dates.pop()
+                if len(deadlines) == 1:
                     time = next(iter(deadlines))[1]
                     if time and re.fullmatch(r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]", time):
                         action["dueAt"] = time
@@ -92,20 +108,12 @@ def main():
         config = json.loads(args.rules.read_text(encoding="utf-8"))
         actions = build_actions(args.archive_root.resolve(), config["rules"])
         if args.apply and actions:
-            user_id = str(UUID(config["ownerId"]))
-            for row in actions:
-                row["user_id"] = user_id
-            base = os.environ["EXCHANGE_SUPABASE_URL"].rstrip("/")
-            if not re.fullmatch(r"https://[a-z0-9-]+\.supabase\.co", base):
-                raise ValueError("Invalid Supabase API URL")
-            key = os.environ["EXCHANGE_SUPABASE_SERVER_KEY"]
-            headers = {
-                "apikey": key, "Content-Type": "application/json",
-                "Prefer": "resolution=merge-duplicates,return=minimal",
-            }
-            if not key.startswith("sb_secret_"):
-                headers["Authorization"] = f"Bearer {key}"
-            request = Request(f"{base}/rest/v1/telegram_itinerary_email_actions?on_conflict=user_id,id",
+            base = config["supabaseUrl"].rstrip("/")
+            token = config["syncToken"]
+            if not re.fullmatch(r"https://[a-z0-9-]+\.supabase\.co", base) or not re.fullmatch(r"[a-f0-9]{64}", token):
+                raise ValueError("Invalid Supabase API configuration")
+            headers = {"X-Itinerary-Gmail-Token": token, "Content-Type": "application/json"}
+            request = Request(f"{base}/functions/v1/telegram-itinerary-tick/gmail",
                               json.dumps(actions).encode(), headers, method="POST")
             with urlopen(request, timeout=15):
                 pass

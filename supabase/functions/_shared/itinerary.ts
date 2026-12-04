@@ -166,7 +166,10 @@ function fromRecord(key: string, data: RecordValue, options: AssistantOptions): 
   const date = occurrence === null ? dateOnly(data.date) || dueDate : local(occurrence, timeZone).date;
   const tentative = data.tentative === true;
   const requiresRoute = kind === "transport" || kind === "slot" || kind === "call" || Boolean(data.origin);
-  const arrive = tentative ? null : before(data.arriveAt, date, start, timeZone);
+  const arrivalLead = bounded(data.arriveBeforeMinutes, 720);
+  const arrive = tentative ? null : start !== null && arrivalLead !== null
+    ? start - arrivalLead * minute
+    : before(data.arriveAt, date, start, timeZone);
   const routeMinutes = bounded(data.routeMinutes, 720);
   const buffers = obj(data.buffers);
   const defaultBuffer = kind === "transport" ? 10 : 5;
@@ -227,7 +230,19 @@ export function buildItinerary(stateValue: unknown, settingsValue: unknown, clou
     if (!saved || str(plan.updatedAt) >= str(saved.updatedAt)) plans.set(id, plan);
   }
   const add = (key: string, value: RecordValue) => {
-    const action = fromRecord(key, { ...value, ...obj(settings.details?.[key]) }, settings);
+    const details = obj(settings.details?.[key]);
+    const merged = { ...value, ...details };
+    if (value.startAt && (details.arriveAt || details.departAt)) {
+      const timeZone = zone(merged.timeZone, zone(settings.trips?.[str(merged.trip)]?.timeZone, zone(settings.timeZone, "Europe/Berlin")));
+      const date = dateOnly(value.date);
+      const currentStart = instant(value.startAt, date, timeZone);
+      const checkedStart = instant(details.expectedStartAt, date, timeZone);
+      if (checkedStart === null || checkedStart !== currentStart) {
+        merged.arriveAt = value.arriveAt;
+        merged.departAt = value.departAt;
+      }
+    }
+    const action = fromRecord(key, merged, settings);
     if (action) byKey.set(key, action);
   };
   for (const [trip, plan] of plans) {
@@ -302,8 +317,12 @@ export function buildItinerary(stateValue: unknown, settingsValue: unknown, clou
       const primary = linked ? byKey.get(linked) : matches.length === 1 ? matches[0] : undefined;
       if (linked && !primary) continue;
       if (primary) {
-        const enriched = emailEnrichment(primary, email);
+        const aliases = Array.isArray(source.aliases) ? source.aliases.map((alias) => str(alias)) : [];
+        const related = aliases.filter((alias) => alias !== primary.key).map((alias) => byKey.get(alias)).filter((item): item is Action => Boolean(item));
+        const grouped = related.reduce((current, item) => emailEnrichment(current, item), primary);
+        const enriched = emailEnrichment(grouped, email);
         if (enriched.kind === "stop") enriched.kind = "email";
+        for (const item of related) byKey.delete(item.key);
         byKey.set(primary.key, enriched);
         continue;
       }
@@ -463,7 +482,9 @@ function morningDelivery(itinerary: Itinerary, now: number): Delivery | null {
       : action.dueDate ? "今日截止（時間待確認）" : "時間待確認";
     parts.push([
       `${timeLabelText}｜${action.title}${action.optional ? "（可跳過）" : ""}`,
+      action.depart !== null ? `建議出門｜${timeLabel(action.depart, action, now)}` : action.originQuestion,
       ...locationLines(action),
+      action.preparation ? `準備｜${action.preparation}` : "",
       action.instruction,
       action.emailUrl,
     ].filter(Boolean).join("\n"));

@@ -105,3 +105,38 @@ test("missing origin never falls back to start minus 45 minutes", () => {
   assert.doesNotMatch(nextItineraryReply(plan, friday("15:05")), /15:20/);
   assert.match(nextItineraryReply(plan, friday("15:05")), /你會從哪裡出發？/);
 });
+
+test("saved itinerary edits recompute the departure and invalidate previously checked absolute times", () => {
+  const withStart = (time: string) => ({
+    travelPlans: [{ id: "trip", days: [{ date: "2026-12-04", activities: [{ id: "train", time,
+      kind: "transport", booked: true, title: "長途列車", location: "出發車站" }] }] }],
+  });
+  const settings = { ...userSettings, details: { "travel:trip:train": {
+    origin: "home", address: "Europaplatz 1, 10557 Berlin", arriveBeforeMinutes: 15,
+    routeMinutes: 5, expectedStartAt: "16:10", departAt: "15:20",
+  } } };
+  const old = buildItinerary(withStart("16:10"), settings);
+  const changed = buildItinerary(withStart("17:10"), settings);
+  assert.deepEqual(dueItineraryDeliveries(changed, friday("14:35")), []);
+  const [delivery] = dueItineraryDeliveries(changed, friday("15:35"));
+  assert.equal(delivery.key, dueItineraryDeliveries(old, friday("14:35"))[0].key);
+  assert.match(delivery.text, /建議出門｜16:20/);
+  assert.match(delivery.text, /最晚到達｜16:55/);
+  assert.doesNotMatch(delivery.text, /15:20/);
+});
+
+test("an email can link a calendar deadline and its task, preserving the task's completion", () => {
+  const state = {
+    tasks: [{ id: "assignment", title: "上傳作業 PDF", templateKind: "course", priority: "high",
+      dueDate: "2026-12-04", status: "not-started" }],
+    studyEvents: [{ id: "submission", title: "作業截止", kind: "deadline", mandatory: true,
+      startDate: "2026-12-04", startTime: "23:00" }],
+  };
+  const settings = { ...userSettings, actions: [{
+    id: "moodle", kind: "email", title: "作業期限", ref: "event:submission", aliases: ["task:assignment"],
+    emailUrl: "https://mail.google.com/mail/#all/abcd", instruction: "上傳 PDF",
+  }] };
+  assert.equal(dueItineraryDeliveries(buildItinerary(state, settings), friday("20:00")).length, 1);
+  state.tasks[0].status = "done";
+  assert.deepEqual(dueItineraryDeliveries(buildItinerary(state, settings), friday("20:00")), []);
+});
