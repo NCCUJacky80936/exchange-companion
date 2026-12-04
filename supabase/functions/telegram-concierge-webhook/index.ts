@@ -10,6 +10,8 @@ import {
   TELEGRAM_MENU_LABELS,
   TELEGRAM_RESOURCE_GROUPS,
 } from "../_shared/telegram.ts";
+import { isItineraryQuestion, nextItineraryReply } from "../_shared/itinerary.ts";
+import { loadItinerary } from "../_shared/itinerary-server.ts";
 import { jsonResponse } from "../_shared/http.ts";
 import { formatTelegramRecipe, isActiveRecipeConnection, pickTelegramRecipe, recipesFromAppState } from "../_shared/recipe.ts";
 import { formatTelegramResources, resourcesFromAppState } from "../_shared/resource.ts";
@@ -65,6 +67,7 @@ type TelegramReplyKeyboard = {
 function telegramMainMenu(): TelegramReplyKeyboard {
   return {
     keyboard: [
+      [{ text: "下一步去哪？" }, { text: "我幾點該出門？" }],
       [{ text: TELEGRAM_MENU_LABELS.capture }, { text: TELEGRAM_MENU_LABELS.recipe }],
       [{ text: TELEGRAM_MENU_LABELS.resources }, { text: TELEGRAM_MENU_LABELS.status }],
       [{ text: TELEGRAM_MENU_LABELS.notebook }, { text: TELEGRAM_MENU_LABELS.help }],
@@ -170,7 +173,7 @@ export async function handler(request: Request): Promise<Response> {
     }
 
     if (update.command?.name === "help" || menuAction?.name === "help" || menuAction?.name === "home") {
-      await sendMain("直接輸入一件交換事項，我會收進整理佇列，等排程整理成待確認提案。下方按鈕可直接找重要資源、抽食譜、查連線，或回到網站；不用記任何指令。\n\nTelegram 不會直接修改手帳，提案仍要在網站確認後才會套用。");
+      await sendMain("直接輸入一件交換事項，我會收進整理佇列，等排程整理成待確認提案。也可以問「下一步去哪？」或「我幾點該出門？」。用 /itinerary_on 開啟每日行程與關鍵提醒，或用 /itinerary_off 暫停。\n\nTelegram 不會直接修改手帳，提案仍要在網站確認後才會套用。");
       return json({ ok: true });
     }
 
@@ -222,10 +225,12 @@ export async function handler(request: Request): Promise<Response> {
       return json({ ok: true });
     }
 
-    if (recipeArgument !== null || resourceQuery !== null || resourceGroupId !== null) {
+    const itineraryQuestion = isItineraryQuestion(update.text);
+    const itineraryToggle = update.text.trim().match(/^\/itinerary_(on|off)(?:@[A-Za-z0-9_]{5,32})?$/i);
+    if (itineraryQuestion || itineraryToggle || recipeArgument !== null || resourceQuery !== null || resourceGroupId !== null) {
       const { data: link, error: linkError } = await admin
         .from("telegram_links")
-        .select("user_id,connection_id")
+        .select("user_id,connection_id,journey_id")
         .eq("telegram_user_id", update.userId)
         .eq("telegram_chat_id", update.chatId)
         .is("revoked_at", null)
@@ -244,6 +249,20 @@ export async function handler(request: Request): Promise<Response> {
       if (connectionError) throw connectionError;
       if (!isActiveRecipeConnection(connection)) {
         await sendMain("這個「交換手帳」連線已過期或停用。請回到網站重新建立 Concierge 連線並配對 Telegram。");
+        return json({ ok: true });
+      }
+      if (itineraryToggle) {
+        const enable = itineraryToggle[1].toLowerCase() === "on";
+        const { error } = await admin.rpc("set_telegram_itinerary_enabled", {
+          requested_user: link.user_id, enabled: enable,
+        });
+        if (error) throw error;
+        await sendMain(enable ? "已開啟每日行程和關鍵提醒。" : "已暫停每日行程和關鍵提醒。");
+        return json({ ok: true });
+      }
+      if (itineraryQuestion) {
+        const itinerary = await loadItinerary(admin, link.user_id, link.journey_id);
+        await sendMain(itinerary ? nextItineraryReply(itinerary) : "這個連線目前沒有已同步的行程。");
         return json({ ok: true });
       }
       const { data: stateRow, error: stateError } = await admin

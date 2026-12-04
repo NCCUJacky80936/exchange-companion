@@ -431,3 +431,8 @@ enabled = true
 verify_jwt = false
 import_map = "./functions/telegram-concierge-webhook/deno.json"
 entrypoint = "./functions/telegram-concierge-webhook/index.ts"
+
+[functions.telegram-itinerary-tick]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/telegram-itinerary-tick/index.ts"

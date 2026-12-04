@@ -85,3 +85,79 @@ ALLOW_CLOUDFLARE_WORKERS_DEPLOY=1 npm run deploy:cloudflare
 也可部署到相容的 Cloudflare Workers 環境。若改用其他平台，先確認 Vinext／Worker build 支援、環境變數、PWA、SPA／RSC routes 與分享連結的重整行為。
 
 部署完成後，重新測試首頁、`robots.txt`、`sitemap.xml`、canonical、JSON-LD、安全標頭、設定、旅行分享、手機安裝與社群預覽。再以無 Token、錯 Token、另一位帳號的 ID 與不允許的 Origin 測試後端，記錄 public URL 與被驗證的 Git commit。
+
+### Telegram 行程助理
+
+沿用已配對的 Telegram Bot。套用 `telegram_daily_assistant` migration，部署 `telegram-concierge-webhook` 和 `telegram-itinerary-tick`。這次的資料和設定限後端管理角色存取。購票信原文、住家和飯店起點不進網站、提案匯出或 Git。
+
+正式環境需有 `pg_cron`、`pg_net` 和 Vault。以資料庫管理角色在 SQL Editor 執行以下設定。把範例專案網址換成已部署的 Supabase Edge Function 網址。SQL 會在資料庫內產生呼叫密鑰，Cron 從 Vault 取用，Edge Function 只比對雜湊。相同名稱的排程會更新，停用時可執行 `select cron.unschedule('exchange-telegram-itinerary');`。
+
+```sql
+do $$
+declare
+  secret_value text;
+begin
+  select decrypted_secret into secret_value
+  from vault.decrypted_secrets where name = 'exchange_telegram_itinerary_tick';
+  if secret_value is null then
+    secret_value := replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', '');
+    perform vault.create_secret(secret_value, 'exchange_telegram_itinerary_tick');
+  end if;
+  insert into public.telegram_itinerary_tick_guard (id, token_hash)
+    values (true, encode(sha256(convert_to(secret_value, 'UTF8')), 'hex'))
+    on conflict (id) do update set token_hash = excluded.token_hash;
+end $$;
+
+select cron.schedule('exchange-telegram-itinerary', '* * * * *', $job$
+  select net.http_post(
+    url := 'https://PROJECT-REF.supabase.co/functions/v1/telegram-itinerary-tick',
+    headers := jsonb_build_object('X-Itinerary-Tick-Secret', secret.decrypted_secret),
+    timeout_milliseconds := 55000
+  )
+  from vault.decrypted_secrets secret
+  where secret.name = 'exchange_telegram_itinerary_tick'
+    and exists (select 1 from public.telegram_itinerary_settings where settings @> '{"enabled":true}');
+$job$);
+```
+
+`telegram_itinerary_settings` 以已配對的手帳擁有人 `user_id` 為索引。確認私有資料後再設 `enabled: true`。固定問法與 `/next`、`/leave` 沿用配對授權。晨報預設當地 08:00，交通提前量預設 45 分鐘。以下為欄位示例，範例資料不可直接開啟推播。
+
+```json
+{
+  "enabled": false,
+  "timeZone": "Europe/Berlin",
+  "morningTime": "08:00",
+  "travelLeadMinutes": 45,
+  "homeAddress": "",
+  "trips": { "trip-id": { "timeZone": "Europe/Paris", "morningTime": "07:30" } },
+  "stays": [
+    { "id": "last-hotel", "checkIn": "2026-01-03", "checkOut": "2026-01-04", "address": "已確認住宿的完整地址" }
+  ],
+  "details": {
+    "travel:trip-id:stop-id": {
+      "kind": "transport",
+      "destination": "出發車站",
+      "address": "車站的完整地址",
+      "arriveAt": "15:55",
+      "origin": "overnight",
+      "routeOrigin": "last-hotel",
+      "routeMinutes": 15,
+      "buffers": { "walk": 5, "wait": 5, "platform": 10 },
+      "platform": "13",
+      "preparation": "帶紙本票"
+    }
+  },
+  "actions": []
+}
+```
+
+- `details` 用 `travel:旅程ID:站點ID`、`event:行事曆ID` 或 `task:任務ID` 補資訊。旅遊站點時間沿用手帳資料。跨日或跨時區時用帶日期及 UTC offset 的時間。手動已核對的建議出門時間可填 `departAt`，變更行程時同步檢查這筆時間。
+- `origin` 可填 `home` 或 `overnight`。沿用家中設定，或找該段交通當地出發日之前一晚唯一確認的住宿。跨城估算的 `routeOrigin` 須符合該晚的住宿 ID，`routeMinutes` 填該起點的表定交通時間。導航連結只帶目的地。
+- `actions` 可加私有臨時行程，填 `id`、`title`、`kind`、`date` 與其他對應欄位。類型包括 `transport`、`slot`、`call`、`school`、`email`、`stop`。可跳過填 `optional: true`，場地未確認填 `tentative: true`，完成或取消填 `status: "done"` 或 `"cancelled"`。
+- 寄送紀錄按帳號及穩定項目鍵去重。Telegram 回應明確限流時會重試。網路中斷或結果不明時保留紀錄，先查 Bot 送達狀態再由管理者重試，以免重複傳送。
+
+#### Gmail 歸檔同步
+
+在既有已授權的 Gmail 歸檔排程成功後執行 `scripts/sync-telegram-gmail.py --archive-root <私有歸檔目錄> --rules <私有規則檔> --apply`。以既有祕密注入方式提供 `EXCHANGE_SUPABASE_URL` 和 `EXCHANGE_SUPABASE_SERVER_KEY`。移除 `--apply` 只計算符合的事項數。腳本不開啟 Gmail、不抓附件，只從列名的已授權歸檔檔案擷取明確指令、截止和原信連結。
+
+規則檔含 `ownerId` 與 `rules`。每條規則指定 `id`、歸檔檔名 `archive`、精確的 `sender` 與 `recipient`、日期界線 `after`／`through`、`subjectPattern`、Telegram 要顯示的 `title`／`instruction`。同一規則只同步最新符合的一封。可為 `deadlinePattern` 指定具名群組 `date`，必須直接匹配信中的 `YYYY-MM-DD`，另可指定 `time` 與規則時區。日期缺失或相互矛盾時顯示待確認。可用 `cancelledPattern`／`donePattern` 處理後續狀態。已存在於手帳的同一件事，用 `ref` 指向原有項目，避免信件與行事曆各自提醒。
